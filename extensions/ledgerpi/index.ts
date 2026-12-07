@@ -16,11 +16,12 @@ import { detectGate } from "../../packages/core/src/gate.ts";
 import { headInfo, isGitRepo, isInWorkTree, pinRepo, type RepoPin } from "../../packages/core/src/git.ts";
 import { handoffBlock } from "../../packages/core/src/handoff.ts";
 import type { LoopResult } from "../../packages/core/src/loop.ts";
+import { MAX_REDIRECTS, redirectReason } from "../../packages/core/src/redirect.ts";
 import { bindUISink, releaseUISink, report, uiSinkBound } from "../../packages/core/src/report.ts";
 import { WORKER_SENTINEL } from "../../packages/core/src/spawn.ts";
 import { classify } from "./classifier.ts";
 import { WorkflowMutex } from "./mutex.ts";
-import { mutatingTarget, redirectReason } from "./redirect.ts";
+import { mutatingTarget } from "./redirect.ts";
 import { ensureReady, HERDR_BLOCKED_EVENT, newState, recordRun, runLedger } from "./runner.ts";
 import { sessionSlug } from "./session.ts";
 import { ledgerSolveTool } from "./tool.ts";
@@ -30,9 +31,6 @@ const READY_TIMEOUT_MS = 750;
 
 /** How long session teardown waits for a cancelled loop to unwind and audit before pi disposes the session. */
 const SHUTDOWN_GRACE_MS = 5_000;
-
-/** How many inline edits the redirect blocks before relenting, so it is never worse than not installed. */
-const MAX_REDIRECTS = 2;
 
 /** How `/ledgerpi` names the config source that pinned the session model's role pair. */
 const ROLE_SOURCE_LABEL: Record<RoleSource, string> = {

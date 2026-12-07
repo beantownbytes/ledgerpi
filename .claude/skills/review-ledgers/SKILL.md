@@ -153,9 +153,12 @@ changes.
   predating the fields have the keys missing; a missing key, `null`, or any non-number
   value aggregates as `unknown`, a distinct bucket from every numeric budget.
 - **passthrough** (an eligible prompt that did not run): `{ t, event:"passthrough",
-  source, harness:"pi", entry:"input"|"redirect", session, provider, model, classified,
+  source, harness:"pi"|"dsh", entry:"input"|"redirect", session, provider, model, classified,
   reason, calls, tokens, cwd }`. Claude Code writes no passthrough rows, and `harness` is
-  absent on older rows.
+  absent on older rows. A `harness:"dsh"` passthrough row is always `entry:"redirect"` with
+  `reason:"redirect-cap"`: the dsh edit redirect relented after its block cap and let an inline
+  edit through. It involves no classifier and no dialog, so keep it out of the classifier
+  reasons and the decline share below.
   For a classifier decline `classified` is `"chat"` and `reason` is one of `classified`
   (a genuine chat verdict), `error`, `aborted`, `invalid` (empty or unparseable answer),
   or `no-model`. For a user decline at the `trigger="ask"` dialog `reason` is `declined`

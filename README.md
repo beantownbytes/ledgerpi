@@ -537,8 +537,9 @@ What to expect from the sub-agents:
 
 The same loop, ledger, gate, and audit log run under dsh (DeepSeek Harness), as a bundle
 that offers a `ledger_solve` tool to agent presets and a `ledgerpi` service to other
-plugins. The manager and workers are dsh subagents. It is explicit only: there is no
-classifier, no auto-trigger, and no edit redirect. For how a run works, see
+plugins. The manager and workers are dsh subagents. A run starts from the tool: there is no
+classifier and no auto-trigger by input. The one automatic path is the opt-in edit redirect
+in [Redirect on dsh](#redirect-on-dsh). For how a run works, see
 [What it does](#what-it-does), [The host owns the ledger](#the-host-owns-the-ledger),
 [Fan-out](#fan-out), and [State](#state).
 
@@ -606,9 +607,36 @@ otherwise that role's spawns are refused. Effort cannot be set per call.
 
 `maxIters`, `gate`, `callTimeoutMs`, `gateTimeoutMs`, `stateDir`, `auditLog`, `fanout`,
 `fanoutMax`, `notesMaxChars`, `planMaxChars`, and `workerMaxTokens` apply as described in
-[Configure](#configure). `providers`, `allowlist`, `roleModel`, the `*Thinking` keys,
-`trigger`, `classifier`, `autoTrigger`, and `redirectSkills` do not. There is no turn limit
-on a manager or worker call; `callTimeoutMs` bounds it.
+[Configure](#configure), and so do `autoTrigger` and `redirectSkills`, as described in
+[Redirect on dsh](#redirect-on-dsh). `providers`, `allowlist`, `roleModel`, the `*Thinking`
+keys, `trigger`, and `classifier` do not. There is no turn limit on a manager or worker call;
+`callTimeoutMs` bounds it.
+
+### Redirect on dsh
+
+Set `autoTrigger = "redirect"` and list skills in `redirectSkills`, as for pi (see
+[Three entry points](#three-entry-points)), to steer a skill run into `ledger_solve`. It
+takes effect only while the service is active, so it also needs the `[dsh]` opt-in.
+
+- **Arming.** A user `/name` skill invocation whose name is in `redirectSkills` (`["*"]`
+  matches any skill invocation) arms that session. A skill the model loads itself does not
+  arm, and neither does an empty list. Ledger manager and worker children never arm.
+- **Blocking.** While armed, the first two inline `edit`, `write`, or `apply_patch` calls
+  whose target is in a git work tree are denied with a reason that tells the model to call
+  `ledger_solve`. For `apply_patch` the target is the session's working directory.
+- **Relenting.** The next such call is allowed and writes a `passthrough` audit row with
+  `entry: "redirect"` and `harness: "dsh"`, so the redirect is never worse than not being
+  installed.
+- **Passing.** A target outside a work tree passes and the session stays armed for the
+  first in-repo edit.
+- **Disarming.** A `ledger_solve` call, the end of the turn, `ledger_solve` not being visible
+  to the agent, or reaching the cap disarms the session. A new skill invocation arms it again.
+- **No ask.** The dsh tool guard is synchronous and cannot ask, so `trigger` does not apply:
+  the redirect always steers. The
+  model can still edit inline by repeating the edit until the cap relents.
+- **Fail open.** Any error while deciding allows the call.
+
+Known gap: an edit made by a sub-agent that the armed session delegates to is not redirected.
 
 ### The tool on dsh
 
@@ -786,7 +814,9 @@ Offer the tool and the service only where that is acceptable.
   `workerModel` are the models that answered, else the requested or `[dsh]` ref, else `null`
   for the session model. `managerTokens` and `workerTokens` are recorded; each message
   counts the total dsh reports, or input plus output (without cache reads and writes) when
-  it reports no total.
+  it reports no total. When the [edit redirect](#redirect-on-dsh) relents after its cap, it
+  also writes an `event: "passthrough"` row with `entry: "redirect"` and `harness: "dsh"`;
+  a run the redirect steered into `ledger_solve` keeps `entry: "tool"`.
 
 ## Configure
 
@@ -829,8 +859,8 @@ cerebras = ["gemma-4-31B"]   # restrict cerebras to this model; omit the entry t
 | `workerMaxTokens` | `{}` | Output-token cap for worker spawns only: `"provider/modelId" = <positive integer>`, e.g. `"local-router/qwen3.8-27b" = 65536`. The key is the worker's effective model (the `[roleModel]` worker, else the session model); a worker whose model has no entry keeps the model's default cap, and the manager is never capped. A malformed table or entry (a key that is not `provider/modelId`, a value that is not a positive integer) is reported and dropped; it never makes the config inert. A model the pi registry does not know is reported at first use and the worker keeps its default cap. A cap at or above the model's context window warns but still applies. A capped worker is spawned on an explicit model, even when it runs on the session model, so pi-subagents' Model Scope applies to it as it does to a pinned model (the model must be in `enabledModels` when scope is on) and an agent-type `model:` frontmatter no longer picks its model. dsh applies the cap too, keyed by the call's or `[dsh]` worker, else the session model; there a role with no cap inherits the session's own output cap, if it has one, and the pi registry and Model Scope notes do not apply. The Claude path ignores the table. |
 | `trigger` | `ask` | How the `input` hook starts the loop on an eligible coding prompt. `ask` shows a Run / Skip / Skip-for-session dialog (print mode, with no UI, passes through; an RPC client receives the dialog and must answer it); `auto` runs without asking; `manual` never runs from the hook and makes no classifier call -- only `/ledger` and `ledger_solve` start runs. |
 | `classifier` | `true` | Whether to run the code-vs-chat classifier. False bypasses classification only: every eligible prompt is treated as code and goes on to `trigger` (asked under `ask`, run under `auto`, never under `manual`); it does not bypass the unconditional continuation-only and escape guards. |
-| `autoTrigger` | `off` | Trigger mode for skill/slash sessions. `redirect` blocks the first inline edit in such a session and steers the model to `ledger_solve`; `off` leaves the tool as the only such path. |
-| `redirectSkills` | `[]` | Slash-command names (no leading `/`; a `skill:` prefix is optional and ignored) the `redirect` mode arms for. Only consulted under `autoTrigger="redirect"`. Empty is fail-closed (arms nothing); `["*"]` arms every skill session. |
+| `autoTrigger` | `off` | Trigger mode for skill/slash sessions. `redirect` blocks the first inline edit in such a session and steers the model to `ledger_solve`; `off` leaves the tool as the only such path. On dsh it also needs the `[dsh]` opt-in and arms only on a user `/name` skill invocation ([Redirect on dsh](#redirect-on-dsh)). |
+| `redirectSkills` | `[]` | Slash-command names (no leading `/`; a `skill:` prefix is optional and ignored) the `redirect` mode arms for. Only consulted under `autoTrigger="redirect"`. Empty is fail-closed (arms nothing); `["*"]` arms every skill session. On dsh it also needs the `[dsh]` opt-in and matches only a user `/name` skill invocation ([Redirect on dsh](#redirect-on-dsh)). |
 | `fanout` | `off` | Concurrent workers per round. `off` runs one worker per round and never asks the manager for a recommendation; `advise` asks the manager for a `### MODE` recommendation each round and records it, but still runs serially; `ask` runs the round as best-of-N only after you confirm it in a dialog (without one, as under `ledgerctl`, dsh, headless pi, or `ledger_solve` without a UI, it runs serially as `no-ui`); `on` runs the round as best-of-N without asking when the manager recommends it and the repo has a gate. A per-call `fanout` (`ledger_solve`, `ledgerctl solve --fanout`) can only lower this. An unrecognized value is ignored and the setting stays `off`. See [Fan-out](#fan-out). |
 | `fanoutMax` | `2` | Workers a best-of-N round runs at once: an integer from 2 to 8. Out of range or not an integer warns and uses `2`. |
 | `callTimeoutMs` | `300000` | Per manager/worker call timeout. A fan-out worker queued behind a full sub-agent concurrency limit counts its wait against this. |
@@ -990,7 +1020,9 @@ cwd), carrying the same `source` stamp. A prompt you decline at the `trigger =
 itself failed; its `classified` is `"code"`, or `null` with `calls: 0` when the
 classifier is off. A decline at the skill-session redirect dialog is written the same
 way with `entry: "redirect"`; no classifier runs there, so its `classified` is always
-`null` with `calls: 0` and `tokens: 0`. Prompts after a session skip,
+`null` with `calls: 0` and `tokens: 0`. On dsh the redirect writes that same row when it
+relents after the cap, not when a dialog is declined (dsh has none), with `harness: "dsh"`,
+`reason: "redirect-cap"`, `classified: null`, `calls: 0` and `tokens: 0`. Prompts after a session skip,
 and prompts with no UI to ask, write nothing. Both are written only past
 every activation guard, so an inert, out-of-scope, or non-git session logs
 nothing.

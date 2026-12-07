@@ -25,6 +25,7 @@ import {
 	realPathOrNull,
 } from "./dsh.ts";
 import { dshGateRunner, gateCheck, sessionPolicy } from "./gate.ts";
+import { createRedirect } from "./redirect.ts";
 import { createDshSpawner, type DshRoles, dshRoles, errorText } from "./spawn.ts";
 
 const ROLES: readonly DshRole[] = ["manager", "worker"];
@@ -58,10 +59,15 @@ function denial(children: ReadonlyMap<string, DshRole>, { agent, name }: DshTool
  * Hold the agents listed in `children` to their role's tools until the plugin
  * unloads: a mask applied as each is created, and a check of every call it makes.
  * Creating an agent listed with an unknown role, or one that cannot be masked, throws.
+ * The one guard it installs applies that denial first and, when none holds, `then`.
  */
-export function restrictLedgerChildren(ctx: DshPluginContext, children: ReadonlyMap<string, DshRole>): void {
+export function restrictLedgerChildren(
+	ctx: DshPluginContext,
+	children: ReadonlyMap<string, DshRole>,
+	then?: (execution: DshToolExecution) => string | undefined,
+): void {
 	ctx.effect(() => ctx.on("agent/created", ({ agent }) => restrictChild(ctx.tools, children.get(agent.id), agent)));
-	ctx.effect(() => ctx.tools.guard((execution) => denial(children, execution)));
+	ctx.effect(() => ctx.tools.guard((execution) => denial(children, execution) ?? then?.(execution)));
 }
 
 type Activation = { warnings: string[] } & (
@@ -286,13 +292,15 @@ function ledgerpiService(ctx: DshPluginContext, children: Map<string, DshRole>):
 	};
 }
 
-/** The root plugin: restricts ledger children and provides the `ledgerpi` service. */
+/** The root plugin: restricts ledger children, redirects armed edits and provides the `ledgerpi` service. */
 export default {
 	name: "ledgerpi",
 	inject: ["subagents", "tools"],
 	apply(ctx: DshPluginContext): void {
 		const children = new Map<string, DshRole>();
-		restrictLedgerChildren(ctx, children);
+		const redirect = createRedirect(ctx, children, () => activation(ctx));
+		restrictLedgerChildren(ctx, children, redirect.guard);
+		ctx.effect(() => ctx.on("session/event", redirect.listen));
 		ctx.provide("ledgerpi", ledgerpiService(ctx, children));
 	},
 };
