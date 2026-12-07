@@ -45,6 +45,7 @@ import {
 	type DshSandboxPolicy,
 	type DshServices,
 	type DshSessionEvent,
+	type DshSessionListener,
 	type DshShell,
 	type DshShellExecution,
 	type DshShellResult,
@@ -53,6 +54,7 @@ import {
 	type DshSubagentActivation,
 	type DshSubagentResult,
 	type DshToolDefinition,
+	type DshToolExecution,
 	type DshToolOptions,
 	type DshToolRestriction,
 	type DshToolRunContext,
@@ -1270,6 +1272,7 @@ function fakeChild(id: string, visible: readonly string[] = [], fail?: Error): F
 /** The part of a plugin context that restricts agents, with what was installed on it. */
 function fakeRegistry() {
 	const listeners = new Set<CreatedListener>();
+	const sessionListeners = new Set<DshSessionListener>();
 	const guards = new Set<Guard>();
 	const disposers: (() => void)[] = [];
 	const add = <T>(set: Set<T>, item: T) => {
@@ -1279,16 +1282,31 @@ function fakeRegistry() {
 		};
 	};
 	const tools: DshTools = {
-		get: (name, agent) => ((agent as FakeChild).visible.includes(name) ? { name } : undefined),
+		get: (name, agent) => (((agent as Partial<FakeChild>).visible ?? [name]).includes(name) ? { name } : undefined),
 		restrict: () => assert.fail("restricted outside an agent context"),
 		guard: (guard) => add(guards, guard),
 	};
+	const guard = (execution: DshToolExecution): string | undefined => {
+		for (const each of guards) {
+			const reason = each(execution);
+			if (reason !== undefined) return reason;
+		}
+		return undefined;
+	};
 	return {
 		listeners,
+		sessionListeners,
 		guards,
 		tools,
-		on: ((name: string, listener: CreatedListener) =>
-			name === "agent/created" ? add(listeners, listener) : () => {}) as DshPluginContext["on"],
+		on: ((name: string, listener: CreatedListener | DshSessionListener) => {
+			if (name === "agent/created") return add(listeners, listener as CreatedListener);
+			if (name === "session/event") return add(sessionListeners, listener as DshSessionListener);
+			return () => {};
+		}) as DshPluginContext["on"],
+		emit: (session: { readonly id: string }, event: DshSessionEvent) => {
+			for (const listener of sessionListeners) listener(session, event);
+		},
+		guard,
 		effect: (setup: () => () => void) => {
 			disposers.push(setup());
 		},
@@ -1296,7 +1314,7 @@ function fakeRegistry() {
 			for (const listener of listeners) assert.equal(listener({ agent }), undefined);
 		},
 		denied: (name: string, id?: string): boolean =>
-			[...guards].some((guard) => guard({ name, agent: id === undefined ? undefined : { id } }) !== undefined),
+			guard({ name, arguments: {}, agent: id === undefined ? undefined : { id } }) !== undefined,
 		unload: () => {
 			for (const dispose of disposers.splice(0)) dispose();
 		},
@@ -1449,9 +1467,163 @@ async function testServiceRestrictions(): Promise<void> {
 	);
 	host.registry.unload();
 	check(
-		"disposing the plugin removes its listener and guard",
-		host.registry.listeners.size === 0 && host.registry.guards.size === 0,
+		"disposing the plugin removes its listeners and guard",
+		host.registry.listeners.size === 0 &&
+			host.registry.sessionListeners.size === 0 &&
+			host.registry.guards.size === 0,
 	);
+}
+
+const REDIRECT = 'autoTrigger = "redirect"\nredirectSkills = ["review-task"]\n[dsh]\n';
+const PARENT_SESSION = { id: "parent-session" };
+
+const skillLaunch = (name: string): DshSessionEvent => ({
+	type: "user/message",
+	data: { source: { kind: "skill-invocation", name } },
+});
+
+const turnEnd: DshSessionEvent = { type: "turn/end", data: { reason: { kind: "completed" } } };
+
+const redirectRows = (): Record<string, unknown>[] =>
+	auditRows().filter((row) => row.event === "passthrough" && row.entry === "redirect");
+
+/** A dsh host under `config`, with a `call` that runs a tool by `agent` through every installed guard. */
+function redirectHost(config: string, services: Partial<DshServices> = {}) {
+	configFrom(`stateDir = "${join(root, "state")}"\n${config}`);
+	const host = dshHost(services);
+	const call = (name: string, args: unknown, agent = PARENT_SESSION.id): string | undefined =>
+		host.registry.guard({ name, arguments: args, agent: { id: agent } });
+	const edit = (file = join(project, "sub", "plan.md"), agent = PARENT_SESSION.id) =>
+		call("edit", { file_path: file }, agent);
+	return { host, call, edit };
+}
+
+function testRedirect(): void {
+	const reasonNamesLoop = (reason: string | undefined) => reason?.includes("ledger_solve") === true;
+
+	const main = redirectHost(REDIRECT);
+	const before = redirectRows().length;
+	check("X1 an edit before any skill launch is allowed", main.edit() === undefined);
+	main.host.registry.emit(PARENT_SESSION, skillLaunch("review-task"));
+	const first = main.edit();
+	const second = main.edit();
+	check(
+		"X1 the first two edits after a listed skill launch are denied",
+		reasonNamesLoop(first) && reasonNamesLoop(second),
+		{
+			first,
+			second,
+		},
+	);
+	check("X1 a denial writes no audit row", redirectRows().length === before);
+	check("X1 the third edit is allowed", main.edit() === undefined);
+	const added = redirectRows().slice(before);
+	check(
+		"X1 the third edit adds one redirect passthrough row",
+		added.length === 1 &&
+			added[0]?.harness === "dsh" &&
+			added[0]?.entry === "redirect" &&
+			added[0]?.event === "passthrough" &&
+			added[0]?.reason === "redirect-cap" &&
+			added[0]?.classified === null &&
+			added[0]?.calls === 0 &&
+			added[0]?.tokens === 0,
+		added,
+	);
+	check("X1 the cap disarms the session", main.edit() === undefined && redirectRows().length === before + 1);
+	main.host.registry.unload();
+	check("X1 unloading removes the listeners and the guard", main.host.registry.sessionListeners.size === 0);
+
+	const allows = (label: string, config: string, event: DshSessionEvent | undefined, file?: string) => {
+		const { host, edit } = redirectHost(config);
+		if (event) host.registry.emit(PARENT_SESSION, event);
+		const reason = edit(file);
+		check(label, reason === undefined, reason);
+	};
+	allows("X2 a skill that is not listed is not armed", REDIRECT, skillLaunch("other-skill"));
+	allows("X3 autoTrigger off arms nothing", REDIRECT.replace("redirect", "off"), skillLaunch("review-task"));
+	allows("X4 no dsh table arms nothing", REDIRECT.replace("[dsh]\n", ""), skillLaunch("review-task"));
+	allows("X5 a path outside any work tree is allowed", REDIRECT, skillLaunch("review-task"), join(space, "loose.txt"));
+	allows("X11 a launch that is not a skill invocation arms nothing", REDIRECT, {
+		type: "user/message",
+		data: { source: { kind: "user" } },
+	});
+
+	const outside = redirectHost(REDIRECT);
+	outside.host.registry.emit(PARENT_SESSION, skillLaunch("review-task"));
+	check("X5 an edit outside a work tree is allowed", outside.edit(join(space, "loose.txt")) === undefined);
+	check("X5 it leaves the session armed", reasonNamesLoop(outside.edit()));
+
+	const solved = redirectHost(REDIRECT);
+	solved.host.registry.emit(PARENT_SESSION, skillLaunch("review-task"));
+	check("X6 a ledger_solve call is allowed", solved.call("ledger_solve", { task: "Do it." }) === undefined);
+	check("X6 a ledger_solve call disarms the session", solved.edit() === undefined);
+
+	const ended = redirectHost(REDIRECT);
+	ended.host.registry.emit(PARENT_SESSION, skillLaunch("review-task"));
+	check("X7 an armed session denies", reasonNamesLoop(ended.edit()));
+	ended.host.registry.emit(PARENT_SESSION, turnEnd);
+	check("X7 the end of the turn disarms the session", ended.edit() === undefined);
+
+	const patch = redirectHost(REDIRECT);
+	patch.host.registry.emit(PARENT_SESSION, skillLaunch("review-task"));
+	const patched = patch.call("apply_patch", { input: "*** Begin Patch\n*** End Patch\n" });
+	check("X8 apply_patch in a work tree is denied", reasonNamesLoop(patched), patched);
+	check("X8 a tool that does not mutate is allowed", patch.call("read", { file_path: "a-file" }) === undefined);
+
+	const broken = redirectHost(REDIRECT);
+	const lookup = broken.host.ctx.get;
+	let failing = false;
+	broken.host.ctx.get = ((name: keyof DshServices) =>
+		failing && name === "agents"
+			? {
+					get: () => {
+						throw new Error("registry unavailable");
+					},
+				}
+			: lookup(name)) as DshPluginContext["get"];
+	broken.host.registry.emit(PARENT_SESSION, skillLaunch("review-task"));
+	failing = true;
+	check("X9 a throwing dependency allows the edit", broken.edit() === undefined);
+	failing = false;
+	check("X9 the session stays armed once it recovers", reasonNamesLoop(broken.edit()));
+
+	const hidden = redirectHost(REDIRECT);
+	Object.assign(hidden.host.parent, { visible: ["edit"] });
+	hidden.host.registry.emit(PARENT_SESSION, skillLaunch("review-task"));
+	check("X12 an agent that cannot see ledger_solve is not redirected", hidden.edit() === undefined);
+	Object.assign(hidden.host.parent, { visible: ["edit", "ledger_solve"] });
+	check("X12 it is disarmed for the rest of the turn", hidden.edit() === undefined);
+}
+
+async function testRedirectChildren(): Promise<void> {
+	let verdict: string | undefined = "not run";
+	const host: ReturnType<typeof dshHost> = dshHost({}, async (spec) => {
+		if (spec.agentPreset === "ledger-worker") {
+			const child: DshAgent = {
+				id: spec.childId,
+				session: {
+					id: spec.childId,
+					header: { cwd: project },
+					requestHeader: () => ({ config: { provider: "example", model: "big" } }),
+				},
+				options: {},
+			};
+			host.live.set(child.id, child);
+			host.registry.emit({ id: spec.childId }, skillLaunch("review-task"));
+			verdict = host.registry.guard({
+				name: "edit",
+				arguments: { file_path: join(project, "sub", "plan.md") },
+				agent: { id: spec.childId },
+			});
+		}
+		return { result: Promise.resolve(completed(REPLY)), dispose: async () => {} };
+	});
+	const outcome = await host.solve({}, REDIRECT);
+	check("X10 a ledger child is never armed by a skill launch", outcome.kind === "ran" && verdict === undefined, {
+		outcome,
+		verdict,
+	});
 }
 
 /** The root plugin applied to fake dsh services; a service given as undefined is absent. */
@@ -3197,6 +3369,8 @@ async function run(): Promise<void> {
 	makeSpace();
 	await testRestrictionFailure();
 	await testServiceRestrictions();
+	testRedirect();
+	await testRedirectChildren();
 	await testServiceInactive();
 	await testServiceParent();
 	await testServiceArguments();

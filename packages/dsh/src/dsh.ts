@@ -67,8 +67,14 @@ export interface DshTurnEndEvent {
 	readonly data: { readonly reason: { readonly kind: string; readonly error?: { readonly message: string } } };
 }
 
+/** A message added to the session; `source.kind` is `skill-invocation` for a user's `/name` launch. */
+export interface DshUserMessageEvent {
+	readonly type: "user/message";
+	readonly data: { readonly source: { readonly kind: string; readonly name?: string } };
+}
+
 /** The session events read here; events of other types also arrive and are ignored. */
-export type DshSessionEvent = DshAssistantMessageEvent | DshTurnEndEvent;
+export type DshSessionEvent = DshAssistantMessageEvent | DshTurnEndEvent | DshUserMessageEvent;
 
 export type DshSessionListener = (session: { readonly id: string }, event: DshSessionEvent) => void;
 
@@ -87,6 +93,8 @@ export interface DshToolRestriction {
 /** One tool call about to run. */
 export interface DshToolExecution {
 	readonly name: string;
+	/** Whatever the model sent, which need not even be an object. */
+	readonly arguments: unknown;
 	/** The calling agent, absent for a call made outside one. */
 	readonly agent?: { readonly id: string };
 }
