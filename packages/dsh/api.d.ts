@@ -12,7 +12,13 @@ export interface DshRoute {
 /** The part of a dsh session the service reads. */
 export interface DshSession {
 	readonly id: string;
-	readonly header: { readonly cwd?: string };
+	readonly header: {
+		readonly cwd?: string;
+		/** The id of the session that delegated this one to it, set for an in-process sub-agent. */
+		readonly parentSession?: string;
+		/** `subagent` for a session created by delegation; absent for a top-level one. */
+		readonly origin?: "subagent";
+	};
 	/** The header of the session's latest model request, or undefined before the first one. */
 	requestHeader(): { readonly config: DshRoute } | undefined;
 }

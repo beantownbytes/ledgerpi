@@ -619,8 +619,10 @@ Set `autoTrigger = "redirect"` and list skills in `redirectSkills`, as for pi (s
 takes effect only while the service is active, so it also needs the `[dsh]` opt-in.
 
 - **Arming.** A user `/name` skill invocation whose name is in `redirectSkills` (`["*"]`
-  matches any skill invocation) arms that session. A skill the model loads itself does not
-  arm, and neither does an empty list. Ledger manager and worker children never arm.
+  matches any skill invocation) arms that session. An in-process dsh sub-agent that an
+  armed session delegates to is armed with it when it is created. A skill the model loads
+  itself does not arm, and neither does an empty list. Ledger manager and worker children
+  never arm.
 - **Blocking.** While armed, the first two inline `edit`, `write`, or `apply_patch` calls
   whose target is in a git work tree are denied with a reason that tells the model to call
   `ledger_solve`. For `apply_patch` the target is the session's working directory.
@@ -630,13 +632,12 @@ takes effect only while the service is active, so it also needs the `[dsh]` opt-
 - **Passing.** A target outside a work tree passes and the session stays armed for the
   first in-repo edit.
 - **Disarming.** A `ledger_solve` call, the end of the turn, `ledger_solve` not being visible
-  to the agent, or reaching the cap disarms the session. A new skill invocation arms it again.
+  to the agent, or reaching the cap disarms that agent, and disarming an agent disarms every
+  agent armed under it. A new skill invocation arms the session again.
 - **No ask.** The dsh tool guard is synchronous and cannot ask, so `trigger` does not apply:
   the redirect always steers. The
   model can still edit inline by repeating the edit until the cap relents.
 - **Fail open.** Any error while deciding allows the call.
-
-Known gap: an edit made by a sub-agent that the armed session delegates to is not redirected.
 
 ### The tool on dsh
 

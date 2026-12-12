@@ -300,6 +300,7 @@ export default {
 		const children = new Map<string, DshRole>();
 		const redirect = createRedirect(ctx, children, () => activation(ctx));
 		restrictLedgerChildren(ctx, children, redirect.guard);
+		ctx.effect(() => ctx.on("agent/created", ({ agent }) => redirect.created(agent)));
 		ctx.effect(() => ctx.on("session/event", redirect.listen));
 		ctx.provide("ledgerpi", ledgerpiService(ctx, children));
 	},

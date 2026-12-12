@@ -44,6 +44,7 @@ import {
 	type DshRole,
 	type DshSandboxPolicy,
 	type DshServices,
+	type DshSession,
 	type DshSessionEvent,
 	type DshSessionListener,
 	type DshShell,
@@ -1487,6 +1488,54 @@ const turnEnd: DshSessionEvent = { type: "turn/end", data: { reason: { kind: "co
 const redirectRows = (): Record<string, unknown>[] =>
 	auditRows().filter((row) => row.event === "passthrough" && row.entry === "redirect");
 
+const reasonNamesLoop = (reason: string | undefined): boolean => reason?.includes("ledger_solve") === true;
+
+/** Whether the rows added since `since` are exactly the one `redirect-cap` passthrough for agent `session`. */
+const capRowFor = (session: string, since: number): boolean => {
+	const added = redirectRows().slice(since);
+	const row = added[0] ?? {};
+	return (
+		added.length === 1 &&
+		row.harness === "dsh" &&
+		row.entry === "redirect" &&
+		row.event === "passthrough" &&
+		row.reason === "redirect-cap" &&
+		row.session === session &&
+		row.classified === null &&
+		row.calls === 0 &&
+		row.tokens === 0
+	);
+};
+
+/** The session header of a session dsh created by delegation from the session `parent`. */
+const delegatedHeader = (parent: string): DshSession["header"] => ({
+	cwd: project,
+	parentSession: parent,
+	origin: "subagent",
+});
+
+/**
+ * Announce a new agent to `host` the way dsh does when one agent delegates to another:
+ * present in the agents service, then created through the `agent/created` listeners.
+ */
+function createDelegate(host: ReturnType<typeof dshHost>, id: string, header: DshSession["header"]): FakeChild {
+	const child: FakeChild = {
+		...fakeChild(id, ["edit", "ledger_solve"]),
+		session: { id, header, requestHeader: () => ({ config: { provider: "example", model: "big" } }) },
+	};
+	host.live.set(id, child);
+	host.registry.create(child);
+	return child;
+}
+
+/** The `edit` of the test work tree that `agent` makes, through every installed guard. */
+const editOf = (host: ReturnType<typeof dshHost>, agent: string): string | undefined =>
+	host.registry.guard({
+		name: "edit",
+		arguments: { file_path: join(project, "sub", "plan.md") },
+		agent: { id: agent },
+	});
+
 /** A dsh host under `config`, with a `call` that runs a tool by `agent` through every installed guard. */
 function redirectHost(config: string, services: Partial<DshServices> = {}) {
 	configFrom(`stateDir = "${join(root, "state")}"\n${config}`);
@@ -1499,8 +1548,6 @@ function redirectHost(config: string, services: Partial<DshServices> = {}) {
 }
 
 function testRedirect(): void {
-	const reasonNamesLoop = (reason: string | undefined) => reason?.includes("ledger_solve") === true;
-
 	const main = redirectHost(REDIRECT);
 	const before = redirectRows().length;
 	check("X1 an edit before any skill launch is allowed", main.edit() === undefined);
@@ -1517,18 +1564,10 @@ function testRedirect(): void {
 	);
 	check("X1 a denial writes no audit row", redirectRows().length === before);
 	check("X1 the third edit is allowed", main.edit() === undefined);
-	const added = redirectRows().slice(before);
 	check(
 		"X1 the third edit adds one redirect passthrough row",
-		added.length === 1 &&
-			added[0]?.harness === "dsh" &&
-			added[0]?.entry === "redirect" &&
-			added[0]?.event === "passthrough" &&
-			added[0]?.reason === "redirect-cap" &&
-			added[0]?.classified === null &&
-			added[0]?.calls === 0 &&
-			added[0]?.tokens === 0,
-		added,
+		capRowFor(PARENT_SESSION.id, before),
+		redirectRows().slice(before),
 	);
 	check("X1 the cap disarms the session", main.edit() === undefined && redirectRows().length === before + 1);
 	main.host.registry.unload();
@@ -1624,6 +1663,111 @@ async function testRedirectChildren(): Promise<void> {
 		outcome,
 		verdict,
 	});
+}
+
+async function testRedirectDelegates(): Promise<void> {
+	const main = redirectHost(REDIRECT);
+	main.host.registry.emit(PARENT_SESSION, skillLaunch("review-task"));
+	const child = createDelegate(main.host, "child-session", delegatedHeader(PARENT_SESSION.id));
+	const blocked = main.edit(undefined, child.id);
+	check("X13 an edit by a child delegated from an armed session is denied", reasonNamesLoop(blocked), blocked);
+
+	const rows = redirectRows().length;
+	check("X14 the child's second edit is denied too", reasonNamesLoop(main.edit(undefined, child.id)));
+	check("X14 the child's third edit is allowed", main.edit(undefined, child.id) === undefined);
+	check("X14 the cap writes one passthrough row for the child", capRowFor(child.id, rows), redirectRows().slice(rows));
+	const stillArmed = main.edit();
+	check("X14 the cap on the child leaves the parent armed on its own budget", reasonNamesLoop(stillArmed), stillArmed);
+
+	const ended = redirectHost(REDIRECT);
+	ended.host.registry.emit(PARENT_SESSION, skillLaunch("review-task"));
+	const ending = createDelegate(ended.host, "child-ending", delegatedHeader(PARENT_SESSION.id));
+	check("X15 the delegated child is armed with its parent", reasonNamesLoop(ended.edit(undefined, ending.id)));
+	ended.host.registry.emit(PARENT_SESSION, turnEnd);
+	check(
+		"X15 the end of the parent's turn disarms the child too",
+		ended.edit(undefined, ending.id) === undefined && ended.edit() === undefined,
+	);
+
+	const deep = redirectHost(REDIRECT);
+	deep.host.registry.emit(PARENT_SESSION, skillLaunch("review-task"));
+	const delegating = createDelegate(deep.host, "delegating-child", delegatedHeader(PARENT_SESSION.id));
+	const grand = createDelegate(deep.host, "grandchild-session", delegatedHeader(delegating.id));
+	const nested = deep.edit(undefined, grand.id);
+	check("X16 a child delegated by an armed child is armed", reasonNamesLoop(nested), nested);
+	deep.call("ledger_solve", { task: "Do it." });
+	check(
+		"X16 a ledger_solve call disarms every agent armed under the caller",
+		deep.edit() === undefined &&
+			deep.edit(undefined, delegating.id) === undefined &&
+			deep.edit(undefined, grand.id) === undefined,
+	);
+
+	let ledgerEdit: string | undefined = "not run";
+	let listedAsLedger = false;
+	let armedParent = false;
+	const host: ReturnType<typeof dshHost> = dshHost({}, async (spec) => {
+		if (spec.agentPreset === "ledger-worker") {
+			host.registry.emit(PARENT_SESSION, skillLaunch("review-task"));
+			const worker = createDelegate(host, spec.childId, delegatedHeader(PARENT_SESSION.id));
+			listedAsLedger = host.service.isLedgerChild(worker.id);
+			armedParent = reasonNamesLoop(editOf(host, PARENT_SESSION.id));
+			ledgerEdit = editOf(host, worker.id);
+		}
+		return { result: Promise.resolve(completed(REPLY)), dispose: async () => {} };
+	});
+	const outcome = await host.solve({}, REDIRECT);
+	check(
+		"X17 a ledger child delegated by an armed parent is never armed",
+		outcome.kind === "ran" && listedAsLedger && armedParent && ledgerEdit === undefined,
+		{ outcome, listedAsLedger, armedParent, ledgerEdit },
+	);
+
+	const fork = redirectHost(REDIRECT);
+	fork.host.registry.emit(PARENT_SESSION, skillLaunch("review-task"));
+	const forked = createDelegate(fork.host, "fork-session", { cwd: project, parentSession: PARENT_SESSION.id });
+	check(
+		"X18 a child whose header does not say it was delegated is not armed",
+		fork.edit(undefined, forked.id) === undefined && reasonNamesLoop(fork.edit()),
+	);
+
+	const idle = redirectHost(REDIRECT);
+	const early = createDelegate(idle.host, "early-child", delegatedHeader(PARENT_SESSION.id));
+	check("X19 a child created while its parent is idle is not armed", idle.edit(undefined, early.id) === undefined);
+	idle.host.registry.emit(PARENT_SESSION, skillLaunch("review-task"));
+	check(
+		"X19 arming the parent afterwards does not arm the child created before it",
+		idle.edit(undefined, early.id) === undefined && reasonNamesLoop(idle.edit()),
+	);
+	idle.host.registry.emit(PARENT_SESSION, turnEnd);
+	const late = createDelegate(idle.host, "late-child", delegatedHeader(PARENT_SESSION.id));
+	check("X19 a child created after the parent was disarmed is not armed", idle.edit(undefined, late.id) === undefined);
+
+	const broken = redirectHost(REDIRECT);
+	broken.host.registry.emit(PARENT_SESSION, skillLaunch("review-task"));
+	const listeners = broken.host.registry.listeners.size;
+	const malformed = [
+		{ id: "malformed-child" },
+		{ id: "malformed-child", session: { id: "malformed-child" } },
+		{ id: "malformed-child", session: { id: "malformed-child", header: { parentSession: PARENT_SESSION.id } } },
+		{ id: "malformed-child", session: { id: "malformed-child", header: { parentSession: 7, origin: "subagent" } } },
+	] as unknown as DshCreatedAgent[];
+	let thrown: unknown;
+	for (const payload of malformed) {
+		try {
+			broken.host.registry.create(payload);
+		} catch (err) {
+			thrown ??= err;
+		}
+	}
+	const after = createDelegate(broken.host, "child-after-malformed", delegatedHeader(PARENT_SESSION.id));
+	check(
+		"X20 a malformed creation arms nothing, throws nothing and leaves the listeners intact",
+		thrown === undefined &&
+			broken.host.registry.listeners.size === listeners &&
+			reasonNamesLoop(broken.edit(undefined, after.id)),
+		thrown instanceof Error ? thrown.message : thrown,
+	);
 }
 
 /** The root plugin applied to fake dsh services; a service given as undefined is absent. */
@@ -3371,6 +3515,7 @@ async function run(): Promise<void> {
 	await testServiceRestrictions();
 	testRedirect();
 	await testRedirectChildren();
+	await testRedirectDelegates();
 	await testServiceInactive();
 	await testServiceParent();
 	await testServiceArguments();
