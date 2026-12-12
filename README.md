@@ -623,9 +623,11 @@ takes effect only while the service is active, so it also needs the `[dsh]` opt-
   armed session delegates to is armed with it when it is created. A skill the model loads
   itself does not arm, and neither does an empty list. Ledger manager and worker children
   never arm.
-- **Blocking.** While armed, the first two inline `edit`, `write`, or `apply_patch` calls
-  whose target is in a git work tree are denied with a reason that tells the model to call
-  `ledger_solve`. For `apply_patch` the target is the session's working directory.
+- **Blocking.** While armed, each agent gets its own budget: the first two inline `edit`,
+  `write`, or `apply_patch` calls whose target is in a git work tree are denied with a
+  reason that tells the model to call `ledger_solve`. A delegated child denied under its
+  own budget does not spend the delegating session's. For `apply_patch` the target is the
+  session's working directory.
 - **Relenting.** The next such call is allowed and writes a `passthrough` audit row with
   `entry: "redirect"` and `harness: "dsh"`, so the redirect is never worse than not being
   installed.

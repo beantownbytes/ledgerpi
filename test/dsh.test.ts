@@ -1669,8 +1669,10 @@ async function testRedirectDelegates(): Promise<void> {
 	check("X13 an edit by a child delegated from an armed session is denied", reasonNamesLoop(blocked), blocked);
 
 	const rows = redirectRows().length;
-	check("X14 the child's second edit is denied too", reasonNamesLoop(main.edit(undefined, child.id)));
-	check("X14 the child's third edit is allowed", main.edit(undefined, child.id) === undefined);
+	const deniedAgain = main.edit(undefined, child.id);
+	check("X14 the child's second edit is denied too", reasonNamesLoop(deniedAgain), deniedAgain);
+	const third = main.edit(undefined, child.id);
+	check("X14 the child's third edit is allowed", third === undefined, third);
 	check("X14 the cap writes one passthrough row for the child", capRowFor(child.id, rows), redirectRows().slice(rows));
 	const stillArmed = main.edit();
 	check("X14 the cap on the child leaves the parent armed on its own budget", reasonNamesLoop(stillArmed), stillArmed);
@@ -1678,22 +1680,27 @@ async function testRedirectDelegates(): Promise<void> {
 	const ended = redirectHost(REDIRECT);
 	ended.host.registry.emit(PARENT_SESSION, skillLaunch("review-task"));
 	const ending = createDelegate(ended.host, "child-ending", delegatedHeader(PARENT_SESSION.id));
-	check("X15 the delegated child is armed with its parent", reasonNamesLoop(ended.edit(undefined, ending.id)));
+	const armed = ended.edit(undefined, ending.id);
+	check("X15 the delegated child is armed with its parent", reasonNamesLoop(armed), armed);
 	ended.host.registry.emit(PARENT_SESSION, turnEnd);
+	const afterEnd = [ended.edit(undefined, ending.id), ended.edit()];
 	check(
 		"X15 the end of the parent's turn disarms the child too",
-		ended.edit(undefined, ending.id) === undefined && ended.edit() === undefined,
+		afterEnd.every((verdict) => verdict === undefined),
+		afterEnd,
 	);
 
 	const capped = redirectHost(REDIRECT);
 	capped.host.registry.emit(PARENT_SESSION, skillLaunch("review-task"));
 	const capping = createDelegate(capped.host, "child-capping", delegatedHeader(PARENT_SESSION.id));
+	const capObserved = [capped.edit(), capped.edit(), capped.edit(), capped.edit(undefined, capping.id)];
 	check(
-		"X15 the parent's own cap disarms its child with it",
-		reasonNamesLoop(capped.edit()) &&
-			reasonNamesLoop(capped.edit()) &&
-			capped.edit() === undefined &&
-			capped.edit(undefined, capping.id) === undefined,
+		"X15b the parent's own cap disarms its child with it",
+		reasonNamesLoop(capObserved[0]) &&
+			reasonNamesLoop(capObserved[1]) &&
+			capObserved[2] === undefined &&
+			capObserved[3] === undefined,
+		capObserved,
 	);
 
 	const deep = redirectHost(REDIRECT);
@@ -1702,12 +1709,13 @@ async function testRedirectDelegates(): Promise<void> {
 	const grand = createDelegate(deep.host, "grandchild-session", delegatedHeader(delegating.id));
 	const nested = deep.edit(undefined, grand.id);
 	check("X16 a child delegated by an armed child is armed", reasonNamesLoop(nested), nested);
+	const rowsBefore = redirectRows().length;
 	deep.call("ledger_solve", { task: "Do it." });
+	const cascade = [deep.edit(), deep.edit(undefined, delegating.id), deep.edit(undefined, grand.id)];
 	check(
 		"X16 a ledger_solve call disarms every agent armed under the caller",
-		deep.edit() === undefined &&
-			deep.edit(undefined, delegating.id) === undefined &&
-			deep.edit(undefined, grand.id) === undefined,
+		cascade.every((verdict) => verdict === undefined) && redirectRows().length === rowsBefore,
+		cascade,
 	);
 
 	let ledgerEdit: string | undefined = "not run";
@@ -1733,22 +1741,28 @@ async function testRedirectDelegates(): Promise<void> {
 	const fork = redirectHost(REDIRECT);
 	fork.host.registry.emit(PARENT_SESSION, skillLaunch("review-task"));
 	const forked = createDelegate(fork.host, "fork-session", { cwd: project, parentSession: PARENT_SESSION.id });
+	const forkObserved = [fork.edit(undefined, forked.id), fork.edit()];
 	check(
 		"X18 a child whose header does not say it was delegated is not armed",
-		fork.edit(undefined, forked.id) === undefined && reasonNamesLoop(fork.edit()),
+		forkObserved[0] === undefined && reasonNamesLoop(forkObserved[1]),
+		forkObserved,
 	);
 
 	const idle = redirectHost(REDIRECT);
 	const early = createDelegate(idle.host, "early-child", delegatedHeader(PARENT_SESSION.id));
-	check("X19 a child created while its parent is idle is not armed", idle.edit(undefined, early.id) === undefined);
+	const idleVerdict = idle.edit(undefined, early.id);
+	check("X19 a child created while its parent is idle is not armed", idleVerdict === undefined, idleVerdict);
 	idle.host.registry.emit(PARENT_SESSION, skillLaunch("review-task"));
+	const stillIdle = [idle.edit(undefined, early.id), idle.edit()];
 	check(
 		"X19 arming the parent afterwards does not arm the child created before it",
-		idle.edit(undefined, early.id) === undefined && reasonNamesLoop(idle.edit()),
+		stillIdle[0] === undefined && reasonNamesLoop(stillIdle[1]),
+		stillIdle,
 	);
 	idle.host.registry.emit(PARENT_SESSION, turnEnd);
 	const late = createDelegate(idle.host, "late-child", delegatedHeader(PARENT_SESSION.id));
-	check("X19 a child created after the parent was disarmed is not armed", idle.edit(undefined, late.id) === undefined);
+	const lateVerdict = idle.edit(undefined, late.id);
+	check("X19 a child created after the parent was disarmed is not armed", lateVerdict === undefined, lateVerdict);
 
 	const broken = redirectHost(REDIRECT);
 	broken.host.registry.emit(PARENT_SESSION, skillLaunch("review-task"));
@@ -1772,8 +1786,13 @@ async function testRedirectDelegates(): Promise<void> {
 		"X20 a malformed creation arms nothing, throws nothing and leaves the listeners intact",
 		thrown === undefined &&
 			broken.host.registry.listeners.size === listeners &&
+			broken.edit(undefined, "malformed-child") === undefined &&
 			reasonNamesLoop(broken.edit(undefined, after.id)),
-		thrown instanceof Error ? thrown.message : thrown,
+		{
+			thrown: thrown instanceof Error ? thrown.message : thrown,
+			malformed: broken.edit(undefined, "malformed-child"),
+			after: broken.edit(undefined, after.id),
+		},
 	);
 }
 
