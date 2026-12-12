@@ -1528,18 +1528,14 @@ function createDelegate(host: ReturnType<typeof dshHost>, id: string, header: Ds
 	return child;
 }
 
-/** The `edit` of the test work tree that `agent` makes, through every installed guard. */
-const editOf = (host: ReturnType<typeof dshHost>, agent: string): string | undefined =>
-	host.registry.guard({
-		name: "edit",
-		arguments: { file_path: join(project, "sub", "plan.md") },
-		agent: { id: agent },
-	});
-
 /** A dsh host under `config`, with a `call` that runs a tool by `agent` through every installed guard. */
-function redirectHost(config: string, services: Partial<DshServices> = {}) {
+function redirectHost(
+	config: string,
+	services: Partial<DshServices> = {},
+	start?: (spec: DshSpawnSpec) => Promise<DshSubagentActivation>,
+) {
 	configFrom(`stateDir = "${join(root, "state")}"\n${config}`);
-	const host = dshHost(services);
+	const host = dshHost(services, start);
 	const call = (name: string, args: unknown, agent = PARENT_SESSION.id): string | undefined =>
 		host.registry.guard({ name, arguments: args, agent: { id: agent } });
 	const edit = (file = join(project, "sub", "plan.md"), agent = PARENT_SESSION.id) =>
@@ -1689,6 +1685,17 @@ async function testRedirectDelegates(): Promise<void> {
 		ended.edit(undefined, ending.id) === undefined && ended.edit() === undefined,
 	);
 
+	const capped = redirectHost(REDIRECT);
+	capped.host.registry.emit(PARENT_SESSION, skillLaunch("review-task"));
+	const capping = createDelegate(capped.host, "child-capping", delegatedHeader(PARENT_SESSION.id));
+	check(
+		"X15 the parent's own cap disarms its child with it",
+		reasonNamesLoop(capped.edit()) &&
+			reasonNamesLoop(capped.edit()) &&
+			capped.edit() === undefined &&
+			capped.edit(undefined, capping.id) === undefined,
+	);
+
 	const deep = redirectHost(REDIRECT);
 	deep.host.registry.emit(PARENT_SESSION, skillLaunch("review-task"));
 	const delegating = createDelegate(deep.host, "delegating-child", delegatedHeader(PARENT_SESSION.id));
@@ -1706,17 +1713,17 @@ async function testRedirectDelegates(): Promise<void> {
 	let ledgerEdit: string | undefined = "not run";
 	let listedAsLedger = false;
 	let armedParent = false;
-	const host: ReturnType<typeof dshHost> = dshHost({}, async (spec) => {
+	const ledger = redirectHost(REDIRECT, {}, async (spec) => {
 		if (spec.agentPreset === "ledger-worker") {
-			host.registry.emit(PARENT_SESSION, skillLaunch("review-task"));
-			const worker = createDelegate(host, spec.childId, delegatedHeader(PARENT_SESSION.id));
-			listedAsLedger = host.service.isLedgerChild(worker.id);
-			armedParent = reasonNamesLoop(editOf(host, PARENT_SESSION.id));
-			ledgerEdit = editOf(host, worker.id);
+			ledger.host.registry.emit(PARENT_SESSION, skillLaunch("review-task"));
+			const worker = createDelegate(ledger.host, spec.childId, delegatedHeader(PARENT_SESSION.id));
+			listedAsLedger = ledger.host.service.isLedgerChild(worker.id);
+			armedParent = reasonNamesLoop(ledger.edit());
+			ledgerEdit = ledger.edit(undefined, worker.id);
 		}
 		return { result: Promise.resolve(completed(REPLY)), dispose: async () => {} };
 	});
-	const outcome = await host.solve({}, REDIRECT);
+	const outcome = await ledger.host.solve({}, REDIRECT);
 	check(
 		"X17 a ledger child delegated by an armed parent is never armed",
 		outcome.kind === "ran" && listedAsLedger && armedParent && ledgerEdit === undefined,
