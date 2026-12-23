@@ -1,5 +1,5 @@
 import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
-import {
+import fs, {
 	chmodSync,
 	existsSync,
 	mkdirSync,
@@ -11,8 +11,10 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { Dispatcher, type Engine, type StepTurn } from "../packages/claude/src/dispatch.ts";
 import type { LedgerEvent, StepEvent, StepReply } from "../packages/claude/src/protocol.ts";
 import { rendezvous } from "../packages/claude/src/rendezvous.ts";
@@ -23,6 +25,7 @@ import {
 	loadConfig,
 } from "../packages/core/src/config.ts";
 import { acquireLock, lockDir, lockHolder } from "../packages/core/src/lock.ts";
+import { type SolveHost, type SolveOutcome, solveTask } from "../packages/core/src/solve.ts";
 import { deadPid, TIMING_KEYS } from "./helpers.ts";
 
 const root = join(tmpdir(), `ledgerpi-claude-test-${process.pid}`);
@@ -604,6 +607,115 @@ function plantClaim(claimRoot: string, pid: number, suffix = "planted"): string 
 	const path = join(dir, `${pid}.${suffix}`);
 	writeFileSync(path, "");
 	return path;
+}
+
+async function solveDirect(overrides: Partial<SolveHost> = {}): Promise<{ outcome: SolveOutcome; spawned: number }> {
+	let spawned = 0;
+	const cfg = configFrom(`stateDir = "${stateDir}"\nauditLog = "${auditLog}"\nfanout = "on"\n${CLAUDE_CONFIG}`);
+	const outcome = await solveTask(
+		cfg,
+		{ cwd: realpathSync(repo), task: "Do it.", session: "s1", gate: "true" },
+		{
+			harness: "claude",
+			entry: "command",
+			provider: "anthropic",
+			model: "claude-sonnet-5-5",
+			managerModel: null,
+			workerModel: null,
+			sessionModel: "anthropic/claude-sonnet-5-5",
+			signal: new AbortController().signal,
+			onProgress: () => {},
+			spawner: () => ({
+				spawn: () => {
+					spawned++;
+					return Promise.resolve({ ok: false, detail: "refused", error: "no such model" });
+				},
+				tally: { tokens: { manager: 0, worker: 0 }, models: { manager: null, worker: null } },
+			}),
+			...overrides,
+		},
+	);
+	return { outcome, spawned };
+}
+
+/** Run `body` while every listing of `dir` after the first fails with `EACCES`. */
+async function withOneListingOf<T>(dir: string, body: () => Promise<T>): Promise<T> {
+	const original = fs.readdirSync;
+	let listings = 0;
+	fs.readdirSync = ((path: string, options?: never) => {
+		if (path === dir && ++listings > 1) throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+		return original(path, options);
+	}) as typeof fs.readdirSync;
+	syncBuiltinESMExports();
+	try {
+		return await body();
+	} finally {
+		fs.readdirSync = original;
+		syncBuiltinESMExports();
+	}
+}
+
+async function testSolveUnreadableHolder(): Promise<void> {
+	resetRepo();
+	const treeRoot = realpathSync(repo);
+	const release = acquireLock(stateDir, treeRoot);
+	try {
+		await withOneListingOf(lockDir(stateDir, treeRoot), async () => {
+			const { outcome, spawned } = await solveDirect();
+			check(
+				"a held lock with an unreadable holder is busy with no holder",
+				isDeepStrictEqual(outcome, { kind: "busy", root: treeRoot, holder: null }) && spawned === 0,
+				{ outcome, spawned },
+			);
+			let thrown: unknown;
+			try {
+				lockHolder(stateDir, treeRoot);
+			} catch (err) {
+				thrown = (err as NodeJS.ErrnoException).code;
+			}
+			check("reading an unreadable lock holder still throws", thrown === "EACCES", thrown);
+		});
+	} finally {
+		release?.();
+	}
+}
+
+async function testSolveThrown(): Promise<void> {
+	resetRepo();
+	const treeRoot = realpathSync(repo);
+	const before = existsSync(auditLog) ? readFileSync(auditLog, "utf8") : null;
+	for (const [label, host] of [
+		[
+			"the spawner",
+			{
+				spawner: () => {
+					throw new Error("boom");
+				},
+			},
+		],
+		[
+			"a spawn",
+			{
+				spawner: () => ({
+					spawn: () => Promise.reject(new Error("boom")),
+					tally: { tokens: { manager: 0, worker: 0 }, models: { manager: null, worker: null } },
+				}),
+			},
+		],
+	] as const) {
+		let message = "did not throw";
+		try {
+			await solveDirect(host);
+		} catch (err) {
+			message = (err as Error).message;
+		}
+		check(`a throw from ${label} reaches the caller`, message === "boom", message);
+		const release = acquireLock(stateDir, treeRoot);
+		check(`a throw from ${label} releases the lock`, release !== null);
+		release?.();
+	}
+	const after = existsSync(auditLog) ? readFileSync(auditLog, "utf8") : null;
+	check("a thrown run writes no audit row", after === before, { before, after });
 }
 
 async function testSharedHostLock(): Promise<void> {
@@ -1387,6 +1499,60 @@ function testConfig(): void {
 	const offRetired = configFrom(`enabled = false\n[blocklist]\nx = []\n[claude]\n`);
 	check("enabled = false wins over a retired [blocklist]", offRetired.claude === null, offRetired.claude);
 
+	const staleOnly = configFrom(
+		'maxIters = 4\ngate = "make check"\nauditLog = "/custom/runs.jsonl"\nstateDir = "/custom/state"\n[dsh]\n',
+	);
+	check(
+		"a stale [dsh]-only file stays inert",
+		!staleOnly.enabled && staleOnly.providers.length === 0 && staleOnly.claude === null,
+		staleOnly,
+	);
+	check(
+		"a stale [dsh]-only file keeps inert defaults and paths",
+		staleOnly.maxIters !== 4 &&
+			staleOnly.gate === null &&
+			staleOnly.auditLog !== "/custom/runs.jsonl" &&
+			staleOnly.stateDir !== "/custom/state",
+		staleOnly,
+	);
+	check("a stale [dsh] key adds no config state", !("dsh" in staleOnly), staleOnly);
+
+	const staleMixed = configFrom(`maxIters = 4\n${provider}[dsh]\n[claude]\n`);
+	check(
+		"stale [dsh] beside valid pi and Claude keeps both active",
+		staleMixed.enabled && staleMixed.claude !== null && staleMixed.maxIters === 4,
+		staleMixed,
+	);
+	check(
+		"stale [dsh] warns through the unknown-key loop",
+		staleMixed.warnings.some((warning) => warning.includes('unknown config key "dsh"')),
+		staleMixed.warnings,
+	);
+	check("stale [dsh] beside valid tables adds no config state", !("dsh" in staleMixed), staleMixed);
+
+	for (const [label, policy] of [
+		["retired [blocklist]", "[blocklist]\nx = []\n"],
+		["malformed [allowlist]", 'allowlist = "no"\n'],
+	] as const) {
+		const withoutClaude = configFrom(`gate = "make check"\n${provider}${policy}[dsh]\n`);
+		check(
+			`stale [dsh] with ${label} and no Claude stays inert`,
+			!withoutClaude.enabled && withoutClaude.providers.length === 0 && withoutClaude.gate === null,
+			withoutClaude,
+		);
+		const withClaude = configFrom(`gate = "make check"\n${provider}${policy}[dsh]\n[claude]\n`);
+		check(
+			`stale [dsh] with ${label} preserves Claude partial success`,
+			!withClaude.enabled && withClaude.claude !== null && withClaude.gate === "make check",
+			withClaude,
+		);
+		check(
+			`stale [dsh] with ${label} still warns as unknown`,
+			withClaude.warnings.some((warning) => warning.includes('unknown config key "dsh"')),
+			withClaude.warnings,
+		);
+	}
+
 	const noProviders = configFrom("maxIters = 4\n");
 	check("no providers and no [claude] stays inert", !noProviders.enabled && noProviders.claude === null, noProviders);
 	check("an inert config ignores its knobs", noProviders.maxIters !== 4, noProviders.maxIters);
@@ -1439,6 +1605,8 @@ async function run(): Promise<void> {
 	await testSolveFanout();
 	await testRefusalStopsFromAnotherTree();
 	await testSharedHostLock();
+	await testSolveUnreadableHolder();
+	await testSolveThrown();
 	await testStaleLock();
 	await testConcurrentLock();
 	testLockReleaseIsOwned();

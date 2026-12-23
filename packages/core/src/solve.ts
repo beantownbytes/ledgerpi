@@ -12,10 +12,7 @@ import { report } from "./report.ts";
 import type { SpawnFn } from "./spawn.ts";
 
 /** A harness whose `ledger_solve` runs through `solveTask`. */
-export type SolveHarness = "claude" | "dsh";
-
-/** What each harness calls the argument that carries the fan-out setting. */
-const FANOUT_ARGUMENT: Record<SolveHarness, string> = { claude: "--fanout", dsh: "fanout" };
+export type SolveHarness = "claude";
 
 /** What a run's steps cost and which models answered, for the audit row and the hand-off. */
 export interface RoleTally {
@@ -181,7 +178,7 @@ export async function solveTask(cfg: LedgerpiConfig, args: SolveArgs, host: Solv
 	const fanout = asFanoutSetting(args.fanout);
 	if (args.fanout !== undefined && fanout === undefined) {
 		(host.warn ?? report)(
-			`[ledgerpi] ignoring ${FANOUT_ARGUMENT[host.harness]} ${JSON.stringify(args.fanout)}: expected off, advise, ask or on`,
+			`[ledgerpi] ignoring --fanout ${JSON.stringify(args.fanout)}: expected off, advise, ask or on`,
 		);
 	}
 	if (host.beforeLock) {
@@ -196,9 +193,8 @@ export async function solveTask(cfg: LedgerpiConfig, args: SolveArgs, host: Solv
 		if (problem !== null) return { kind: "rejected", ...problem };
 	}
 	if (host.signal.aborted) return { kind: "canceled" };
-	// A dsh run lives inside the dsh server, so stopping it must not signal that process.
 	const root = repo.workTree;
-	const release = acquireLock(cfg.stateDir, root, { sharedProcess: host.harness === "dsh" });
+	const release = acquireLock(cfg.stateDir, root);
 	if (release === null) return { kind: "busy", root, holder: readableHolder(cfg.stateDir, root) };
 
 	try {
