@@ -54,11 +54,11 @@ ignored and fall through to the next tier.
 
 **Fail-closed caveat:** tiers 3 and 4 (the config's `auditLog` and `stateDir`) are
 honored only when the config loads *valid* -- it exists, parses, and either has a
-`[claude]` or `[dsh]` table, or defines at least one provider, has no retired
+`[claude]` table, or defines at least one provider, has no retired
 `[blocklist]` table, and, if a `[allowlist]` table is present, that table is well-formed
-(the table is optional; an absent one is valid and empty). A `[claude]` or `[dsh]` table,
+(the table is optional; an absent one is valid and empty). A `[claude]` table,
 even an empty one, opts that harness in. Those pi conditions do not
-govern a `[claude]` or `[dsh]` table: with one, a config with no providers, a retired
+govern that table: with one, a config with no providers, a retired
 `[blocklist]`, or a malformed `[allowlist]` leaves pi inert, but that table's harness
 runs and the file's paths are honored. If the config is not valid by these rules, ledgerpi is inert
 and its runtime resolver falls back to `LEDGERPI_AUDIT_LOG` if set, then
@@ -82,8 +82,8 @@ rather than reporting it as complete.
 ## Record schema
 
 The log is JSON Lines, one object per line, of two `event` kinds. Fields below are the
-ones the extension's `audit.ts` actually writes; re-derive against that source if it
-changes.
+ones the extension's `audit.ts` writes or reads; re-derive against that source if it
+changes. Current writers emit `pi` and `claude`; `dsh` is historical only.
 
 - **run** (one per completed loop, from any entry point): `{ t, event:"run", source,
   harness:"pi"|"claude"|"dsh", entry:"input"|"tool"|"command"|"service", session, provider, model,
@@ -106,7 +106,7 @@ changes.
   row from a version predating the fields, which is missing, not zero, and aggregates
   as untimed. `harness` is absent on older rows, which aggregate as `unknown`. Claude rows
   have `provider:"anthropic"`, `model:null` (the loop runs outside the session model),
-  and the model each role was observed answering on. Claude and dsh rows both write
+  and the model each role was observed answering on. Claude rows and historical dsh rows both write
   `managerTokens`/`workerTokens`; they are `null` on pi, reported as `n/a`. Check each
   harness's cache-read accounting before stating what its token counts include.
   `repoUrl` (origin, http(s) userinfo stripped), `branch`, and the
@@ -155,8 +155,8 @@ changes.
 - **passthrough** (an eligible prompt that did not run): `{ t, event:"passthrough",
   source, harness:"pi"|"dsh", entry:"input"|"redirect", session, provider, model, classified,
   reason, calls, tokens, cwd }`. Claude Code writes no passthrough rows, and `harness` is
-  absent on older rows. A `harness:"dsh"` passthrough row is always `entry:"redirect"` with
-  `reason:"redirect-cap"`: the dsh edit redirect relented after its block cap and let an inline
+  absent on older rows. A historical `harness:"dsh"` passthrough row is always `entry:"redirect"` with
+  `reason:"redirect-cap"`: the retired dsh edit redirect relented after its block cap and let an inline
   edit through. It involves no classifier and no dialog, so keep it out of the classifier
   reasons and the decline share below.
   For a classifier decline `classified` is `"chat"` and `reason` is one of `classified`
@@ -323,7 +323,7 @@ pooled with a same-model run of the same session model.
     group_by([src,.provider,.model])[]|[(.[0]|src),"\(.[0].provider)/\(.[0].model)","runs=\(map(select(.event=="run"))|length)","passthrough=\(map(select(.event=="passthrough"))|length)"]|@tsv'
   ```
 
-- Harness split (`harness` absent on older rows reads as `unknown`; claude and dsh rows
+- Harness split (`harness` absent on older rows reads as `unknown`; claude rows and historical dsh rows
   write `managerTokens`/`workerTokens`, and pi reports `n/a`). Never pool the harnesses in
   a cost comparison: check each harness's cache-read accounting before stating what its
   `tokens` include. The views above do not split by harness, so when the log holds more

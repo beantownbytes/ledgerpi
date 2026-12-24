@@ -1497,6 +1497,18 @@ try {
 		{ event: "run", harness: "claude", converged: false, managerTokens: 1, workerTokens: 2 },
 		{ event: "run", converged: true },
 		{ event: "run", harness: "claude", source: "benchmark", converged: true, managerTokens: 100, workerTokens: 200 },
+		{ event: "run", harness: "dsh", entry: "tool", converged: true, managerTokens: 7, workerTokens: 8 },
+		{ event: "run", harness: "dsh", entry: "service", converged: false, managerTokens: 3, workerTokens: 4 },
+		{
+			event: "passthrough",
+			harness: "dsh",
+			entry: "redirect",
+			source: "organic",
+			reason: "redirect-cap",
+			classified: null,
+			calls: 0,
+			tokens: 0,
+		},
 		{ event: "passthrough", harness: "claude" },
 	];
 	writeFileSync(harnessLog, `${harnessRows.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
@@ -1508,10 +1520,17 @@ try {
 				[
 					"benchmark\tclaude\truns=1\tconverged=1\tmanagerTokens=100\tworkerTokens=200",
 					"unknown\tclaude\truns=2\tconverged=1\tmanagerTokens=11\tworkerTokens=22",
+					"unknown\tdsh\truns=2\tconverged=1\tmanagerTokens=10\tworkerTokens=12",
 					"unknown\tpi\truns=1\tconverged=1\tmanagerTokens=n/a\tworkerTokens=n/a",
 					"unknown\tunknown\truns=1\tconverged=1\tmanagerTokens=n/a\tworkerTokens=n/a",
 				].join("\n"),
 			out,
+		);
+		const reasonOut = runRecipe(recipesByKey.reason, harnessLog);
+		check(
+			"historical dsh redirect-cap passthrough stays in the reason mix",
+			reasonOut.split("\n").includes("organic\tredirect-cap\t1"),
+			reasonOut,
 		);
 	} finally {
 		rmSync(harnessDir, { recursive: true, force: true });
